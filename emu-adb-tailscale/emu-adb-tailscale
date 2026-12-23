@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Per-machine settings (such as the tunnel target) live outside the repo.
+# Lines are EMU_ADB_NAME=value and are read, never executed. A variable that is
+# already set in the environment wins.
+CONFIG_FILE="${EMU_ADB_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/emu-adb-tailscale/config}"
+if [ -r "$CONFIG_FILE" ]; then
+  while IFS='=' read -r name value || [ -n "$name" ]; do
+    value="${value%$'\r'}"
+    if [[ "$name" =~ ^EMU_ADB_[A-Z_]+$ ]] && [ -z "${!name:-}" ]; then
+      printf -v "$name" '%s' "$value"
+    fi
+  done < "$CONFIG_FILE"
+fi
+
+ADB_BIN="${ADB:-adb}"
+SERIAL="${EMU_ADB_SERIAL:-}"
+PORT="${EMU_ADB_PORT:-5555}"
+LOCAL_HOST="${EMU_ADB_LOCAL_HOST:-}"
+LOCAL_PORT="${EMU_ADB_LOCAL_PORT:-}"
+TAILSCALE_BIN="${EMU_ADB_TAILSCALE_BIN:-}"
+TUNNEL_TARGET="${EMU_ADB_TUNNEL_TARGET:-}"
+TUNNEL_KEY="${EMU_ADB_TUNNEL_KEY:-$HOME/.ssh/hoster}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/emu-adb-tailscale"
+MODE="serve"
+ACTION="up"
+VERIFY=1
+
+usage() {
+  cat <<'USAGE'
+Usage: emu-adb-tailscale [--tunnel [user@host]] [--serial SERIAL] [--port 5555]
+                         [--off] [--status]
+
+Publish the Android device that is currently running so another machine can
+`adb connect` to it. The device is auto-detected; pass --serial only when more
+than one is attached.
+
+Modes:
+  (default)             Tailscale Serve. Publishes on the tailnet at PORT.
+                        Works for any peer whose routing lets it reach the
+                        tailnet.
+  --tunnel [user@host]  Reverse SSH tunnel. Forwards PORT on the remote host's
+                        loopback to this machine's adbd. Use this when the
+                        remote end cannot route the tailnet (e.g. a VPN on that
+                        host swallows 100.64.0.0/10). Target defaults to
+                        EMU_ADB_TUNNEL_TARGET, the key to ~/.ssh/hoster.
+
+Options:
+  -s, --serial SERIAL   device serial (default: the one ready device)
+  -p, --port PORT       port to publish on (default 5555)
+      --local-host H    override the detected local adbd host
+      --local-port N    override the detected local adbd port
+      --key PATH        ssh key for --tunnel (default ~/.ssh/hoster)
+      --off             tear down the serve config or tunnel, then exit
+      --status          show the detected device and current exposure
+      --no-verify       skip the ADB handshake checks
+  -h, --help            this text
+
+Environment: ADB, EMU_ADB_SERIAL, EMU_ADB_PORT, EMU_ADB_LOCAL_HOST,
+             EMU_ADB_LOCAL_PORT, EMU_ADB_TAILSCALE_BIN, EMU_ADB_TUNNEL_TARGET,
+             EMU_ADB_TUNNEL_KEY, EMU_ADB_CONFIG
+Config file: ~/.config/emu-adb-tailscale/config, with the EMU_ADB_* names above
+             as NAME=value lines. The environment wins over the file.
+
+Notes:
+  * Emulators already publish adbd on 127.0.0.1:<console-port + 1>; this tool
+    does NOT run `adb tcpip` on them, because restarting guest adbd is
+    unnecessary and drops the running device.
+  * USB devices do need `adb tcpip`, and then listen on the *device's* LAN
+    address, not on host loopback. That case is detected and handled.
+  * Under WSL, `adb` here is a client of the Windows adb server, which has no
+    tailnet route. Never test with `adb connect <tailnet-ip>` from this machine
+    -- it will always time out. Locally the device is just 127.0.0.1:<adbd>.
+USAGE
+}
+
+die() {
+  printf 'emu-adb-tailscale: %s\n' "$*" >&2
+  exit 1
+}
+
+note() {
+  printf 'emu-adb-tailscale: %s\n' "$*" >&2
+}
+
+is_number() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --serial|-s)
+      [ "$#" -ge 2 ] || die "$1 needs a value"
+      SERIAL="$2"; shift 2 ;;
+    --serial=*) SERIAL="${1#--serial=}"; shift ;;
+    --port|-p)
+      [ "$#" -ge 2 ] || die "$1 needs a value"
+      PORT="$2"; shift 2 ;;
+    --port=*) PORT="${1#--port=}"; shift ;;
+    --local-host)
+      [ "$#" -ge 2 ] || die "$1 needs a value"
+      LOCAL_HOST="$2"; shift 2 ;;
+    --local-host=*) LOCAL_HOST="${1#--local-host=}"; shift ;;
+    --local-port)
+      [ "$#" -ge 2 ] || die "$1 needs a value"
+      LOCAL_PORT="$2"; shift 2 ;;
+    --local-port=*) LOCAL_PORT="${1#--local-port=}"; shift ;;
+    --key)
+      [ "$#" -ge 2 ] || die "$1 needs a value"
+      TUNNEL_KEY="$2"; shift 2 ;;
+    --key=*) TUNNEL_KEY="${1#--key=}"; shift ;;
+    --tunnel)
+      MODE="tunnel"
+      # An optional bare target may follow, but not another flag.
+      if [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ]; then
+        TUNNEL_TARGET="$2"; shift
+      fi
+      shift ;;
+    --tunnel=*) MODE="tunnel"; TUNNEL_TARGET="${1#--tunnel=}"; shift ;;
+    --serve) MODE="serve"; shift ;;
+    --off) ACTION="off"; shift ;;
+    --status) ACTION="status"; shift ;;
+    --no-verify) VERIFY=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+is_number "$PORT" || die "port must be numeric: $PORT"
+[ -z "$LOCAL_PORT" ] || is_number "$LOCAL_PORT" || die "local port must be numeric: $LOCAL_PORT"
+
+# --- ADB handshake probe, used against both local and remote endpoints -------
+
+read -r -d '' ADB_PROBE_PY <<'PY' || true
+import socket, struct, sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+
+def frame(cmd, arg0, arg1, data):
+    c = int.from_bytes(cmd, 'little')
+    return struct.pack('<6I', c, arg0, arg1, len(data),
+                       sum(data) & 0xFFFFFFFF, c ^ 0xFFFFFFFF) + data
+
+try:
+    s = socket.create_connection((host, port), 6)
+except OSError as e:
+    print(f'unreachable: {e}', file=sys.stderr)
+    raise SystemExit(2)
+s.settimeout(6)
+try:
+    s.sendall(frame(b'CNXN', 0x01000000, 256 * 1024, b'host::emu-adb-tailscale\x00'))
+    reply = s.recv(1024)
+except OSError as e:
+    print(f'no adb response: {e}', file=sys.stderr)
+    raise SystemExit(3)
+finally:
+    s.close()
+
+if reply[:4] == b'CNXN':
+    banner = reply[24:].decode('utf-8', 'replace')
+    model = ''
+    for field in banner.split(';'):
+        if field.startswith('ro.product.model='):
+            model = field.split('=', 1)[1]
+    print(model or 'ok')
+elif reply[:4] == b'AUTH':
+    print('auth')
+else:
+    print(f'unexpected reply: {reply[:4]!r}', file=sys.stderr)
+    raise SystemExit(4)
+PY
+
+probe_local() {
+  printf '%s' "$ADB_PROBE_PY" | python3 - "$1" "$2"
+}
+
+probe_remote() {
+  printf '%s' "$ADB_PROBE_PY" \
+    | ssh -i "$TUNNEL_KEY" -o BatchMode=yes -o ConnectTimeout=10 \
+        -o StrictHostKeyChecking=accept-new "$TUNNEL_TARGET" \
+        "python3 - 127.0.0.1 $1"
+}
+
+# --- tunnel helpers ---------------------------------------------------------
+
+tunnel_pidfile() {
+  printf '%s/tunnel-%s-%s.pid\n' "$STATE_DIR" \
+    "$(printf '%s' "$TUNNEL_TARGET" | tr -c 'A-Za-z0-9._-' '_')" "$PORT"
+}
+
+tunnel_pid() {
+  local f pid
+  f="$(tunnel_pidfile)"
+  [ -r "$f" ] || return 1
+  pid="$(cat "$f")"
+  is_number "$pid" || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against a recycled pid belonging to something else.
+  ps -p "$pid" -o args= 2>/dev/null | grep -q -- "-R $PORT:" || return 1
+  printf '%s\n' "$pid"
+}
+
+tunnel_stop() {
+  local pid
+  if pid="$(tunnel_pid)"; then
+    kill "$pid" 2>/dev/null || true
+    rm -f "$(tunnel_pidfile)"
+    return 0
+  fi
+  rm -f "$(tunnel_pidfile)"
+  return 1
+}
+
+resolve_tunnel_target() {
+  [ -n "$TUNNEL_TARGET" ] \
+    || die "no tunnel target; pass --tunnel user@host or set EMU_ADB_TUNNEL_TARGET in $CONFIG_FILE"
+}
+
+# --- tailscale helpers ------------------------------------------------------
+
+find_tailscale() {
+  if [ -n "$TAILSCALE_BIN" ]; then
+    printf '%s\n' "$TAILSCALE_BIN"
+    return
+  fi
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+    return
+  fi
+  for candidate in \
+    "/mnt/c/Program Files/Tailscale/tailscale.exe" \
+    "/mnt/c/Program Files (x86)/Tailscale/tailscale.exe"; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+}
+
+require_tailscale() {
+  ts_bin="$(find_tailscale)"
+  [ -n "$ts_bin" ] || die "tailscale binary not found; set EMU_ADB_TAILSCALE_BIN=/path/to/tailscale"
+}
+
+# --- teardown ---------------------------------------------------------------
+
+if [ "$ACTION" = "off" ]; then
+  if [ "$MODE" = "tunnel" ]; then
+    resolve_tunnel_target
+    if tunnel_stop; then
+      printf 'Stopped tunnel to %s (port %s)\n' "$TUNNEL_TARGET" "$PORT"
+    else
+      printf 'No tunnel to %s on port %s was running\n' "$TUNNEL_TARGET" "$PORT"
+    fi
+  else
+    require_tailscale
+    "$ts_bin" serve --tcp="$PORT" off >/dev/null 2>&1 \
+      || die "could not remove serve config for port $PORT"
+    printf 'Removed tailnet exposure on port %s\n' "$PORT"
+  fi
+  exit 0
+fi
+
+command -v "$ADB_BIN" >/dev/null 2>&1 || die "adb not found; install platform-tools or set ADB=/path/to/adb"
+
+# --- device discovery -------------------------------------------------------
+
+# Ready serials, emulator entries first so that a device listed both as
+# emulator-NNNN and as a leftover 127.0.0.1:NNNN+1 transport is named by its
+# emulator serial.
+ready_devices() {
+  "$ADB_BIN" devices -l 2>/dev/null \
+    | awk 'NR > 1 && $2 == "device" { print ($1 ~ /^emulator-/ ? 0 : 1) "\t" $1 }' \
+    | sort -s -k1,1 | cut -f2
+}
+
+# Map a serial to the host:port where its adbd can already be reached.
+# Emulators: console port N means adbd is on host loopback port N+1.
+# Network serials: they are already host:port.
+# Anything else is USB and needs `adb tcpip` first.
+endpoint_for() {
+  case "$1" in
+    emulator-*)
+      local console="${1#emulator-}"
+      is_number "$console" || { printf 'usb\n'; return; }
+      printf '127.0.0.1:%s\n' "$((console + 1))"
+      ;;
+    *:*)
+      printf '%s\n' "$1"
+      ;;
+    *)
+      printf 'usb\n'
+      ;;
+  esac
+}
+
+pick_device() {
+  local devices serial ep seen_eps="" uniq="" count=0
+  devices="$(ready_devices)"
+  [ -n "$devices" ] || die "no ready Android device; check \`$ADB_BIN devices\`"
+
+  # Collapse entries that resolve to the same adbd endpoint. A running
+  # emulator is commonly listed twice (emulator-5554 and 127.0.0.1:5555).
+  while IFS= read -r serial; do
+    [ -n "$serial" ] || continue
+    ep="$(endpoint_for "$serial")"
+    if [ "$ep" != "usb" ] && printf '%s\n' "$seen_eps" | grep -qxF "$ep"; then
+      continue
+    fi
+    [ "$ep" = "usb" ] || seen_eps="$seen_eps
+$ep"
+    uniq="$uniq$serial "
+    count=$((count + 1))
+  done <<EOF
+$devices
+EOF
+
+  if [ "$count" -gt 1 ]; then
+    note "more than one device is ready: $uniq"
+    die "pass --serial to choose one"
+  fi
+  printf '%s\n' "${uniq% }"
+}
+
+if [ -z "$SERIAL" ]; then
+  SERIAL="$(pick_device)"
+else
+  ready_devices | grep -qxF "$SERIAL" || die "adb does not report $SERIAL as ready"
+fi
+
+model="$("$ADB_BIN" -s "$SERIAL" shell getprop ro.product.model 2>/dev/null | tr -d '\r\n')"
+
+# --- resolve the local adbd endpoint ---------------------------------------
+
+endpoint="$(endpoint_for "$SERIAL")"
+
+if [ "$endpoint" = "usb" ]; then
+  # A USB device has no host-side adbd socket. Switch it to TCP mode and
+  # target the address the device itself listens on.
+  note "$SERIAL is attached over USB; enabling adb tcpip $PORT on the device"
+  "$ADB_BIN" -s "$SERIAL" tcpip "$PORT" >/dev/null || die "adb tcpip failed for $SERIAL"
+  sleep 2
+  device_ip="$("$ADB_BIN" -s "$SERIAL" shell ip -f inet -o addr show 2>/dev/null \
+    | awk '$2 != "lo" { split($4, a, "/"); print a[1]; exit }' | tr -d '\r')"
+  [ -n "$device_ip" ] || die "could not determine the device's IP address; pass --local-host"
+  endpoint="$device_ip:$PORT"
+fi
+
+target_host="${LOCAL_HOST:-${endpoint%:*}}"
+target_port="${LOCAL_PORT:-${endpoint##*:}}"
+
+# An IP literal, never "localhost": under WSL mirrored networking the Windows
+# side listens on both 127.0.0.1 and [::1], but only the IPv4 loopback is
+# reachable from Linux. Resolving to ::1 silently breaks the forward.
+case "$target_host" in
+  localhost) target_host="127.0.0.1" ;;
+esac
+
+# --- verify the endpoint really speaks ADB ----------------------------------
+
+if [ "$VERIFY" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
+  if handshake="$(probe_local "$target_host" "$target_port" 2>&1)"; then
+    case "$handshake" in
+      auth) note "$target_host:$target_port requires adb authorisation; approve the prompt on the device" ;;
+    esac
+  else
+    die "$target_host:$target_port did not answer an ADB handshake ($handshake)"
+  fi
+elif [ "$VERIFY" -eq 1 ]; then
+  timeout 5 bash -c "exec 3<>/dev/tcp/$target_host/$target_port" 2>/dev/null \
+    || die "nothing is listening on $target_host:$target_port"
+fi
+
+# --- status -----------------------------------------------------------------
+
+if [ "$ACTION" = "status" ]; then
+  printf 'Device:      %s%s\n' "$SERIAL" "${model:+ ($model)}"
+  printf 'Local adbd:  %s:%s\n' "$target_host" "$target_port"
+  printf '\n'
+  if [ "$MODE" = "tunnel" ]; then
+    resolve_tunnel_target
+    if pid="$(tunnel_pid)"; then
+      printf 'Tunnel:      up (pid %s) %s -> 127.0.0.1:%s\n' "$pid" "$TUNNEL_TARGET" "$PORT"
+    else
+      printf 'Tunnel:      down (%s port %s)\n' "$TUNNEL_TARGET" "$PORT"
+    fi
+  else
+    require_tailscale
+    "$ts_bin" serve status
+  fi
+  exit 0
+fi
+
+# --- publish ----------------------------------------------------------------
+
+if [ "$MODE" = "tunnel" ]; then
+  resolve_tunnel_target
+  [ -r "$TUNNEL_KEY" ] || die "ssh key not readable: $TUNNEL_KEY"
+  mkdir -p "$STATE_DIR"
+
+  if pid="$(tunnel_pid)"; then
+    note "tunnel already running (pid $pid)"
+  else
+    rm -f "$(tunnel_pidfile)"
+    nohup ssh -i "$TUNNEL_KEY" \
+      -o BatchMode=yes \
+      -o ExitOnForwardFailure=yes \
+      -o StrictHostKeyChecking=accept-new \
+      -o ServerAliveInterval=30 \
+      -o ServerAliveCountMax=3 \
+      -N -R "$PORT:$target_host:$target_port" "$TUNNEL_TARGET" \
+      >>"$STATE_DIR/tunnel.log" 2>&1 &
+    pid=$!
+    printf '%s\n' "$pid" > "$(tunnel_pidfile)"
+    sleep 3
+    kill -0 "$pid" 2>/dev/null \
+      || die "tunnel failed to start; see $STATE_DIR/tunnel.log"
+  fi
+
+  if [ "$VERIFY" -eq 1 ]; then
+    remote="$(probe_remote "$PORT" 2>&1)" \
+      || die "tunnel is up but 127.0.0.1:$PORT on $TUNNEL_TARGET did not answer ADB ($remote)"
+  fi
+
+  printf 'Device:      %s%s\n' "$SERIAL" "${model:+ ($model)}"
+  printf 'Local adbd:  %s:%s (verified)\n' "$target_host" "$target_port"
+  printf 'Tunnel:      %s -> 127.0.0.1:%s%s\n' "$TUNNEL_TARGET" "$PORT" \
+    "${remote:+ (verified: $remote)}"
+  printf '\n'
+  printf 'On %s:\n' "${TUNNEL_TARGET#*@}"
+  printf '  adb connect 127.0.0.1:%s\n' "$PORT"
+  printf 'Tear down with: emu-adb-tailscale --tunnel --off --port %s\n' "$PORT"
+  exit 0
+fi
+
+require_tailscale
+
+serve_output="$("$ts_bin" serve --bg --yes "--tcp=$PORT" "tcp://$target_host:$target_port" 2>&1)" || {
+  if printf '%s\n' "$serve_output" | grep -qi 'access denied'; then
+    die "Tailscale denied the serve config. Run once: sudo tailscale set --operator=\$USER"
+  fi
+  die "tailscale serve failed: $serve_output"
+}
+
+"$ts_bin" serve status --json 2>/dev/null | grep -q "\"$PORT\"" \
+  || die "tailscale accepted the command but no serve config is registered for port $PORT"
+
+ts_ip="$("$ts_bin" ip -4 2>/dev/null | awk 'NR == 1 { sub(/\r$/, ""); print; exit }')"
+[ -n "$ts_ip" ] || die "could not determine the Tailscale IPv4 address"
+ts_name="$("$ts_bin" status --json 2>/dev/null \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d["Self"]["DNSName"] or "").rstrip("."))' 2>/dev/null || true)"
+
+printf 'Device:      %s%s\n' "$SERIAL" "${model:+ ($model)}"
+printf 'Local adbd:  %s:%s (verified)\n' "$target_host" "$target_port"
+printf 'Tailnet:     %s:%s\n' "$ts_ip" "$PORT"
+[ -n "$ts_name" ] && printf '             %s:%s\n' "$ts_name" "$PORT"
+printf '\n'
+printf 'From another tailnet machine:\n'
+printf '  adb connect %s:%s\n' "$ts_ip" "$PORT"
+printf 'Tear down with: emu-adb-tailscale --off --port %s\n' "$PORT"
+
+if grep -qi microsoft /proc/version 2>/dev/null; then
+  printf '\n'
+  printf 'Note: this WSL adb is a client of the Windows adb server, which has no\n'
+  printf '      tailnet route. `adb connect %s:%s` will time out here; use\n' "$ts_ip" "$PORT"
+  printf '      127.0.0.1:%s locally and the tailnet address from other machines.\n' "$target_port"
+fi
